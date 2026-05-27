@@ -1,0 +1,8 @@
+# 쉘 스크립트 + 서비스 unit + Python = Pi(Linux) 에서 실행 = LF 강제
+*.sh         text eol=lf
+*.py         text eol=lf
+*.service    text eol=lf
+*.json       text eol=lf
+*.json.tmpl  text eol=lf
+*.md         text eol=lf
+.gitignore   text eol=lf

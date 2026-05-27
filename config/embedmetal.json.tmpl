@@ -1,0 +1,31 @@
+{
+  "infra_id": "CD01",
+  "photo_pin": 6,
+  "siren_pin": 7,
+  "pull": "down",
+  "active": "low",
+  "bounce_ms": 5.0,
+  "min_duration_ms": 10.0,
+  "max_duration_ms": 30000.0,
+  "pending_timeout_sec": 2.0,
+  "post_siren_ignore_sec": 5.0,
+  "window_sec": 0.8,
+  "max_pending": 100,
+  "db_path": "data/metal.db",
+  "log_path": "data/logs/embedmetal.log",
+  "shai": {
+    "enabled": false,
+    "base_url": "https://www.haccp.or.kr/haccpapi/rest",
+    "lcpmt_no": "",
+    "apiky_nm": "",
+    "timeout_sec": 5.0,
+    "poll_interval_sec": 0.5,
+    "batch_size": 10,
+    "max_record_age_sec": 5.0
+  },
+  "web": {
+    "host": "0.0.0.0",
+    "port": 8080,
+    "show_inject": false
+  }
+}

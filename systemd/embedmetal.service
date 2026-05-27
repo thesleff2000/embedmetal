@@ -1,0 +1,22 @@
+[Unit]
+Description=embedmetal — 금속검출기 SmartHACCP 송신 시스템
+Documentation=https://github.com/thesleff2000/embedmetal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+WorkingDirectory=/home/pi/Desktop/embedmetal
+ExecStart=/usr/bin/python3 /home/pi/Desktop/embedmetal/app.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# GPIO 권한 — pi 사용자는 보통 gpio 그룹 멤버
+SupplementaryGroups=gpio
+
+[Install]
+WantedBy=multi-user.target
