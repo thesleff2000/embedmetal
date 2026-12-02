@@ -92,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
     upload_worker = UploadWorker(
         store=store,
         client=shai_client,
+        state=state,
         lcpmt_no=cfg.shai.lcpmt_no,
         apiky_nm=cfg.shai.apiky_nm,
         enabled=cfg.shai.enabled,

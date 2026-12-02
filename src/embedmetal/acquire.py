@@ -119,6 +119,7 @@ class EdgeAcquirer:
         min_duration_ms: float = DEFAULT_MIN_DURATION_MS,
         max_duration_ms: float = DEFAULT_MAX_DURATION_MS,
         latch_mode: bool = False,
+        button=None,
     ) -> None:
         if not latch_mode:
             if min_duration_ms < 0 or max_duration_ms <= min_duration_ms:
@@ -139,7 +140,9 @@ class EdgeAcquirer:
         # gpiozero 규칙: pull_up 이 True/False 면 active_state 는 None 이어야 함.
         # pull_up=None 만 active_state 명시 가능.
         bounce_s = bounce_ms / 1000.0
-        if pull_up is None:
+        if button is not None:
+            self._button = button
+        elif pull_up is None:
             self._button = Button(
                 pin,
                 pull_up=None,
@@ -156,7 +159,10 @@ class EdgeAcquirer:
 
         self._button.when_activated = self._on_up
         self._button.when_deactivated = self._on_down
-        if self._latch_mode:
+        if button is not None:
+            logger.info("[%s] EdgeAcquirer 시작 CFNET channel=%d latch=%s bounce=%.1fms",
+                        source, pin, self._latch_mode, bounce_ms)
+        elif self._latch_mode:
             logger.info(
                 "[%s] EdgeAcquirer (latch) 시작 pin=GPIO%d pull_up=%s bounce=%.1fms",
                 source, pin, pull_up, bounce_ms,

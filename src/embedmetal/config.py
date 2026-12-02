@@ -46,6 +46,10 @@ class WebConfig:
 @dataclass
 class AppConfig:
     infra_id: str = "CD01"
+    input_backend: str = "gpio"
+    cfnet_address: int = 0
+    cfnet_photo_channel: int = 1
+    cfnet_siren_channel: int = 0
     photo_pin: int = 6
     siren_pin: int = 7
     pull: str = "down"        # up / down / none (현장 CP-IO13-4C = down)
@@ -130,6 +134,7 @@ class ConfigManager:
     def __init__(self, *, config_dir: str | Path) -> None:
         self._dir = Path(config_dir)
         self._lock = threading.RLock()
+        self._shai_update_lock = threading.Lock()
         self._cfg = load(self._dir)
         self._on_shai_change: list = []
         self._on_system_change: list = []
@@ -158,38 +163,40 @@ class ConfigManager:
         batch_size: int | None = None,
         max_record_age_sec: float | None = None,
     ) -> ShaiConfig:
-        with self._lock:
-            s = self._cfg.shai
-            if enabled is not None:
-                s.enabled = bool(enabled)
-            if base_url is not None:
-                s.base_url = base_url
-            if lcpmt_no is not None:
-                s.lcpmt_no = lcpmt_no
-            if apiky_nm is not None:
-                s.apiky_nm = apiky_nm
-            if timeout_sec is not None:
-                s.timeout_sec = float(timeout_sec)
-            if poll_interval_sec is not None:
-                s.poll_interval_sec = float(poll_interval_sec)
-            if batch_size is not None:
-                s.batch_size = int(batch_size)
-            if max_record_age_sec is not None:
-                s.max_record_age_sec = float(max_record_age_sec)
-            save(self._cfg, self._dir)
-            snapshot = ShaiConfig(**asdict(s))
-        # 콜백 lock 밖에서 호출 (deadlock 회피)
-        for cb in list(self._on_shai_change):
-            try:
-                cb(snapshot)
-            except Exception:
-                logger.exception("shai change 콜백 예외")
-        return snapshot
+        with self._shai_update_lock:
+            with self._lock:
+                s = self._cfg.shai
+                if enabled is not None:
+                    s.enabled = bool(enabled)
+                if base_url is not None:
+                    s.base_url = base_url
+                if lcpmt_no is not None:
+                    s.lcpmt_no = lcpmt_no
+                if apiky_nm is not None:
+                    s.apiky_nm = apiky_nm
+                if timeout_sec is not None:
+                    s.timeout_sec = float(timeout_sec)
+                if poll_interval_sec is not None:
+                    s.poll_interval_sec = float(poll_interval_sec)
+                if batch_size is not None:
+                    s.batch_size = int(batch_size)
+                if max_record_age_sec is not None:
+                    s.max_record_age_sec = float(max_record_age_sec)
+                save(self._cfg, self._dir)
+                snapshot = ShaiConfig(**asdict(s))
+            # Notify outside the config lock, while preserving update order.
+            for cb in list(self._on_shai_change):
+                try:
+                    cb(snapshot)
+                except Exception:
+                    logger.exception("shai change 콜백 예외")
+            return snapshot
 
     def update_system(
         self,
         *,
         infra_id: str | None = None,
+        input_backend: str | None = None,
         photo_pin: int | None = None,
         siren_pin: int | None = None,
         pull: str | None = None,
@@ -206,8 +213,12 @@ class ConfigManager:
         EdgeAcquirer/Matcher 재생성 필요. 현 시점 pipeline_test 는 시작 시 1회 read.
         infra_id 만 Processor 가 listener 로 hot-reload 가능.
         """
+        if input_backend is not None and input_backend not in ("gpio", "cfnet"):
+            raise ValueError("입력 방식은 GPIO 또는 CFNET이어야 합니다")
         with self._lock:
             c = self._cfg
+            if input_backend is not None:
+                c.input_backend = input_backend
             if infra_id is not None:
                 v = infra_id.strip()
                 if not v:

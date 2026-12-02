@@ -2,13 +2,23 @@
 
 ## 설치
 
-Pi 에서 (인터넷 필요):
+인터넷에 연결된 Raspberry Pi OS에서 실행합니다.
+
+**GPIO 설비**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/thesleff2000/embedmetal/main/install.sh | sudo bash
 ```
 
-= apt 의존성 + 코드 배치 (`~/Desktop/embedmetal/`) + 부팅 시 자동 시작 등록 + 즉시 가동.
+**Modular Pi + CFDI-16B 설비**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/thesleff2000/embedmetal/main/install.sh | sudo bash -s -- --cfnet
+```
+
+설치 전 CFDI-16B를 연결하고 전원을 켭니다. 기본값은 모듈 주소 0, 포토센서 1번, 사이렌 0번입니다. 설치 명령이 재부팅을 안내하면 재부팅 후 같은 명령을 다시 실행합니다.
+
+프로그램은 `~/Desktop/embedmetal/`에 설치되고 부팅 시 자동으로 시작합니다.
 
 ## 실행
 
@@ -17,6 +27,23 @@ curl -fsSL https://raw.githubusercontent.com/thesleff2000/embedmetal/main/instal
 ```
 http://<Pi_IP>:8080
 ```
+
+## CFDI-16B 입력
+
+통신 화면에서 입력 방식을 선택할 수 있습니다. 기본값과 다른 CFDI 배선은 `config/embedmetal.json`에서 아래 항목을 수정합니다.
+
+```json
+{
+  "input_backend": "cfnet",
+  "cfnet_address": 0,
+  "cfnet_photo_channel": 1,
+  "cfnet_siren_channel": 0
+}
+```
+
+모듈 주소와 입력 번호를 실제 배선에 맞춘 후 서비스를 재시작합니다. 짧은 센서 신호의 검출 여부는 현장에서 확인합니다.
+
+신규 설치의 SHAI 송신은 꺼져 있습니다. 사용하려면 웹의 **통신** 화면에서 설비별 인허가번호와 통합 API 키를 설정합니다.
 
 ## 운영 명령
 
@@ -29,7 +56,7 @@ sudo journalctl -u embedmetal -f     # 로그
 
 ## 업데이트
 
-같은 설치 명령 재실행 (config·DB 보존):
+아래 명령은 기존 입력 방식, SHAI 설정, DB를 보존합니다.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/thesleff2000/embedmetal/main/install.sh | sudo bash
@@ -38,6 +65,6 @@ curl -fsSL https://raw.githubusercontent.com/thesleff2000/embedmetal/main/instal
 ## 제거
 
 ```bash
-sudo ~/Desktop/embedmetal/uninstall.sh          # 코드만 (config/data 보존)
-sudo ~/Desktop/embedmetal/uninstall.sh --purge  # 전체
+sudo bash ~/Desktop/embedmetal/uninstall.sh          # 코드만 (config/data 보존)
+sudo bash ~/Desktop/embedmetal/uninstall.sh --purge  # 전체
 ```

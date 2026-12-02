@@ -29,6 +29,7 @@ _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE / "src"))
 
 from embedmetal.acquire import EdgeAcquirer  # noqa: E402
+from embedmetal.cfnet import CfdiInputs  # noqa: E402
 from embedmetal.config import ConfigManager  # noqa: E402
 from embedmetal.matcher import Matcher  # noqa: E402
 from embedmetal.processor import Processor  # noqa: E402
@@ -105,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     upload_worker = UploadWorker(
         store=store, client=shai_client,
+        state=state,
         lcpmt_no=cfg.shai.lcpmt_no, apiky_nm=cfg.shai.apiky_nm,
         enabled=cfg.shai.enabled,
         poll_interval_sec=cfg.shai.poll_interval_sec,
@@ -137,26 +139,46 @@ def main(argv: list[str] | None = None) -> int:
         mode_provider=lambda: state.mode,  # photo↓ 시점 mode 캡처 (느린 벨트 대응)
     )
 
+    if cfg.input_backend not in ("gpio", "cfnet"):
+        raise ValueError(f"Unknown input backend: {cfg.input_backend}")
+    cfdi = None
+    if cfg.input_backend == "cfnet":
+        cfdi = CfdiInputs(cfg.cfnet_address, cfg.cfnet_photo_channel,
+                          cfg.cfnet_siren_channel, cfg.bounce_ms)
     pull_up, active_state = _pull_args(cfg.pull, cfg.active)
     photo = EdgeAcquirer(
-        source="photo", pin=cfg.photo_pin, handler=matcher.on_photo,
+        source="photo", pin=cfg.cfnet_photo_channel if cfdi else cfg.photo_pin,
+        handler=matcher.on_photo,
         pull_up=pull_up, active_state=active_state,
         bounce_ms=cfg.bounce_ms,
         min_duration_ms=cfg.min_duration_ms,
         max_duration_ms=cfg.max_duration_ms,
+        button=cfdi.photo if cfdi else None,
     )
     siren = EdgeAcquirer(
-        source="siren", pin=cfg.siren_pin, handler=matcher.on_siren,
+        source="siren", pin=cfg.cfnet_siren_channel if cfdi else cfg.siren_pin,
+        handler=matcher.on_siren,
         pull_up=pull_up, active_state=active_state,
         bounce_ms=cfg.bounce_ms,
         latch_mode=True,
+        button=cfdi.siren if cfdi else None,
     )
+    if cfdi:
+        cfdi.start()
+
+    stop_event = threading.Event()
+    restart_event = threading.Event()
+
+    def request_restart() -> None:
+        restart_event.set()
+        stop_event.set()
 
     web = WebServer(
         state=state, store=store, infra_id=cfg.infra_id,
         host=host, port=port,
         show_inject=not args.no_inject,
         config_mgr=cfg_mgr, upload_worker=upload_worker,
+        on_restart=request_restart,
     )
 
     # ── config 변경 listener (단일 프로세스 = 즉시 반영) ──
@@ -191,14 +213,16 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"embedmetal app 시작 — http://{host}:{port}")
     print(f"  config={args.config}/embedmetal.json  db={db_path}")
-    print(f"  infra_id={cfg.infra_id} photo=GPIO{cfg.photo_pin} "
-          f"siren=GPIO{cfg.siren_pin} pull={cfg.pull}")
+    if cfdi:
+        print(f"  infra_id={cfg.infra_id} CFNET address={cfg.cfnet_address} "
+              f"photo={cfg.cfnet_photo_channel} siren={cfg.cfnet_siren_channel}")
+    else:
+        print(f"  infra_id={cfg.infra_id} photo=GPIO{cfg.photo_pin} "
+              f"siren=GPIO{cfg.siren_pin} pull={cfg.pull}")
     print(f"  matcher pending_timeout={cfg.pending_timeout_sec}s "
           f"ignore={cfg.post_siren_ignore_sec}s")
     print(f"  SHAI enabled={cfg.shai.enabled} base={cfg.shai.base_url}")
     print("Ctrl+C 종료.")
-
-    stop_event = threading.Event()
 
     def _on_signal(signum, _frame) -> None:
         stop_event.set()
@@ -210,9 +234,13 @@ def main(argv: list[str] | None = None) -> int:
         pass
 
     try:
-        stop_event.wait()
+        while not stop_event.wait(0.1):
+            if cfdi and cfdi.error is not None:
+                raise RuntimeError("CFNET input read failed") from cfdi.error
     finally:
         log.info("종료 중...")
+        if cfdi:
+            cfdi.close()
         photo.close()
         siren.close()
         matcher.close()
@@ -221,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         _client_ref["c"].close()
         store.close()
         log.info("종료 완료")
-    return 0
+    return 1 if restart_event.is_set() else 0
 
 
 if __name__ == "__main__":

@@ -1,15 +1,15 @@
 """web — 패널 스타일 Web UI (모든다해 사 검출기 터치 패널 참고).
 
 페이지 구성:
-    GET  /                — 메인 (제품 정보 + 모드 hero + 카운터 + 시편 모드 선택 + DEMO)
+    GET  /                — 메인 (제품 정보 + 모드 hero + 카운터 + 시편 모드 선택)
     GET  /records         — 조회 (최근 20건 + SHAI 통계)
     GET  /time            — 시간 (현재 / 카운터 기준 / 상태)
     POST /mode            — 시편 mode 변경
     POST /product         — product_id + product_name 변경
     POST /run             — running=True (측정 활성)
     POST /halt            — running=False (측정 정지)
+    POST /process         — 운영 중 SHAI 송신 설정
     POST /reset_counters  — 카운터 리셋 (counter_reset_at = now)
-    POST /inject          — DEMO 가짜 record 주입 (show_inject=True 일 때만)
     GET  /api/state       — JSON
     GET  /api/records     — JSON
 
@@ -25,7 +25,6 @@ import html
 import json
 import logging
 import threading
-import uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -33,13 +32,8 @@ from urllib.parse import parse_qs
 
 from .config import ConfigManager
 from .record import (
-    CCP_TYPE_CD,
-    CHECK_TYPE,
     MODE_MAPPING,
-    AnomalyKind,
     Mode,
-    Record,
-    RecordCategory,
 )
 from .state import RuntimeState, StateSnapshot
 from .store import SqliteStore
@@ -110,7 +104,7 @@ body {
 .status-pill.halt { background: #e74c3c; color: #fff; }
 
 /* 메인 그리드 */
-.main { display: grid; gap: 1rem; }
+.main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
 
 /* 모드 hero */
 .mode-hero {
@@ -127,7 +121,37 @@ body {
 }
 
 /* 카운터 */
-.counters { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+.counters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.operation-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+.operation-actions { display: grid; gap: .5rem; width: 200px; max-width: 100%; }
+.process-switch {
+  --switch-off: #526178; --switch-on: #187446; --switch-focus: #2467a9;
+  display: flex; align-items: center; gap: .6rem; min-height: 44px;
+  color: #2c3a4d; cursor: pointer;
+}
+.process-switch input {
+  appearance: none; display: grid; place-items: center start; margin: 0 0 0 auto;
+  width: 46px; height: 26px; flex: none; border: 0; border-radius: 99px;
+  padding: 3px; background: var(--switch-off); cursor: inherit;
+}
+.process-switch input::before {
+  content: ""; width: 20px; height: 20px; border-radius: 50%; background: #fff;
+}
+.process-switch input:checked { background: var(--switch-on); }
+.process-switch input:checked::before { transform: translateX(20px); }
+.process-switch input:focus-visible { outline: 3px solid var(--switch-focus); outline-offset: 2px; }
+.process-switch input:active:not(:disabled) { filter: brightness(.8); }
+.process-switch:has(input:disabled) { cursor: not-allowed; }
+.process-switch input:disabled { opacity: .7; }
+@media (hover: hover) {
+  .process-switch:hover input:not(:disabled) { filter: brightness(1.15); }
+}
+.process-error { margin: 0; color: #a32a20; font-size: .85rem; }
+@media (max-width: 600px) {
+  .operation-head { flex-direction: column; align-items: stretch; }
+  .operation-actions { width: 100%; }
+  .counters { grid-template-columns: minmax(0, 1fr); }
+}
 .counter-card {
   background: #fff; border-radius: 10px; padding: 1.1rem;
   text-align: center; border: 1px solid #d8dde6; position: relative;
@@ -255,15 +279,6 @@ tr.anomaly td:nth-child(2) { color: #e67e22; font-weight: 600; }
   margin-top: .3rem; font-family: monospace;
 }
 
-/* DEMO inject */
-.demo-row { display: flex; flex-wrap: wrap; gap: .5rem; }
-.demo-row button {
-  padding: .6rem 1rem; cursor: pointer; border-radius: 6px;
-  border: 1px solid #aaa; background: #fff; font-size: .9rem;
-}
-.demo-row button:hover { background: #f0f0f0; }
-
-.footer { text-align: center; color: #99a; font-size: .8rem; margin-top: 1.5rem; }
 """
 
 
@@ -278,11 +293,11 @@ def _render_header(snap: StateSnapshot) -> str:
 <form class="header" method="post" action="/product">
   <div class="field">
     <label>제품번호</label>
-    <input name="product_id" value="{html.escape(snap.product_id)}" placeholder="P001" autocomplete="off">
+    <input name="product_id" value="{html.escape(snap.product_id)}" autocomplete="off">
   </div>
   <div class="field">
     <label>제품명</label>
-    <input name="product_name" value="{html.escape(snap.product_name)}" placeholder="설탕 등" autocomplete="off">
+    <input name="product_name" value="{html.escape(snap.product_name)}" autocomplete="off">
   </div>
   <button class="save-btn" type="submit">저장</button>
   <span class="status-pill {status_cls}" id="status-pill">{status_text}</span>
@@ -329,7 +344,6 @@ def _render_layout(
   <div class="main">
     {_render_header(snap)}
     {content}
-    <p class="footer">embedmetal · 새로고침 = 최신 상태</p>
   </div>
 </div>
 {_render_sidebar(active)}
@@ -341,9 +355,26 @@ def _render_layout(
 # ──────────────────────────────────────────────────────────
 # 페이지별 본문
 # ──────────────────────────────────────────────────────────
-def _render_main(
-    state: RuntimeState, store: SqliteStore, *, show_inject: bool,
-) -> str:
+def _render_process_control(enabled: bool, *, locked: bool) -> str:
+    status = "활성 고정" if locked else ("활성" if enabled else "비활성")
+    return f"""
+<form id="process-control" method="post" action="/process">
+  <label class="process-switch" for="process-switch">
+    <strong id="process-label">공정</strong>
+    <span id="process-status" aria-hidden="true">{status}</span>
+    <input id="process-switch" type="checkbox" role="switch" aria-labelledby="process-label"
+           aria-describedby="process-error" name="enabled" value="1"
+           {'checked' if enabled else ''} {'disabled' if locked else ''}>
+  </label>
+  <input type="hidden" name="enabled" value="0">
+  <p id="process-error" class="process-error" role="alert" hidden></p>
+  {'<noscript><button type="submit">적용</button></noscript>' if not locked else ''}
+</form>
+"""
+
+
+def _render_main(state: RuntimeState, store: SqliteStore,
+                 config_mgr: ConfigManager | None = None) -> str:
     """메인 — 운영(PRODUCT) 전용. 정상/불량 = mode='PRODUCT' 만 집계.
 
     TEST 모드면 자동으로 /test 안내 (메인은 운영 화면 고정).
@@ -353,26 +384,10 @@ def _render_main(
     cats = store.count_by_category(after=reset_at, mode="PRODUCT")
     in_test = snap.mode != Mode.PRODUCT
     reset_str = reset_at.strftime("%Y-%m-%d %H:%M:%S")
-
-    inject_html = ""
-    if show_inject:
-        inject_html = (
-            '<div class="section" id="demo">'
-            '<h2>DEMO 가짜 record 주입 '
-            '<small style="font-weight:normal;color:#999">'
-            '(GPIO 없는 환경 시연용 · 현재 mode 로 주입)</small></h2>'
-            '<div class="demo-row">'
-            '<form method="post" action="/inject">'
-            '<input type="hidden" name="kind" value="DETECT">'
-            '<button type="submit">DETECT 1개</button></form>'
-            '<form method="post" action="/inject">'
-            '<input type="hidden" name="kind" value="NO_DETECT">'
-            '<button type="submit">NO_DETECT 1개</button></form>'
-            '<form method="post" action="/inject">'
-            '<input type="hidden" name="kind" value="STUCK">'
-            '<button type="submit">STUCK 1개</button></form>'
-            '</div></div>'
-        )
+    enabled = in_test or (config_mgr.get().shai.enabled if config_mgr else False)
+    process_control = (
+        _render_process_control(enabled, locked=in_test)
+    ) if config_mgr else ''
 
     test_banner = ""
     if in_test:
@@ -380,8 +395,6 @@ def _render_main(
             '<div class="section" style="border:2px solid #e67e22;background:#fff7ef">'
             f'<h2 style="color:#e67e22">⚠ 현재 시편검사 모드: '
             f'{html.escape(MODE_LABELS[snap.mode])}</h2>'
-            '<p style="margin:.3rem 0 .8rem">메인 카운터는 운영(제품) 전용. '
-            '시편검사 진행/종료는 시편검사 화면에서.</p>'
             '<a class="panel-btn" style="display:inline-flex;max-width:240px" '
             'href="/test">시편검사 화면으로</a>'
             '</div>'
@@ -389,13 +402,15 @@ def _render_main(
 
     return f"""
 <!-- 운영 헤더 + test 토글 -->
-<div class="section" style="display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap">
+<div class="section operation-head">
   <div>
     <div class="label" style="color:#888;font-size:.9rem">현재</div>
     <div style="font-size:1.6rem;font-weight:700;color:#2c3a4d">검출 (운영) 모드</div>
-    <div class="ccp" style="font-size:.8rem;color:#4a90e2;font-family:monospace">CCP {html.escape(CCP_TYPE_CD)} · CD000 · prdct_yn=Y</div>
   </div>
-  <a class="panel-btn" style="max-width:200px;background:#e67e22" href="/test">test 모드</a>
+  <div class="operation-actions">
+    {process_control}
+    <a class="panel-btn" style="width:100%;background:#e67e22" href="/test">test 모드</a>
+  </div>
 </div>
 
 {test_banner}
@@ -421,6 +436,43 @@ def _render_main(
 </div>
 
 <script>
+const processForm = document.getElementById('process-control');
+const processSwitch = document.getElementById('process-switch');
+const processStatus = document.getElementById('process-status');
+let savingProcess = false;
+
+function showProcess(enabled, locked) {{
+  processSwitch.checked = enabled;
+  processSwitch.disabled = locked;
+  processStatus.textContent = locked ? '활성 고정' : (enabled ? '활성' : '비활성');
+}}
+
+processSwitch?.addEventListener('change', async () => {{
+  const enabled = processSwitch.checked;
+  const error = document.getElementById('process-error');
+  savingProcess = true;
+  processSwitch.disabled = true;
+  processForm.setAttribute('aria-busy', 'true');
+  processStatus.textContent = '적용 중';
+  error.hidden = true;
+  try {{
+    const response = await fetch('/process', {{
+      method: 'POST', headers: {{Accept: 'application/json'}},
+      body: new URLSearchParams({{enabled: enabled ? '1' : '0'}}),
+    }});
+    const result = await response.json();
+    if (!response.ok && response.status !== 409) throw new Error();
+    showProcess(result.shai_enabled, result.shai_test_locked);
+  }} catch (e) {{
+    showProcess(!enabled, false);
+    error.textContent = '공정 상태를 적용하지 못했습니다.';
+    error.hidden = false;
+  }} finally {{
+    savingProcess = false;
+    processForm.removeAttribute('aria-busy');
+  }}
+}});
+
 async function refreshState() {{
   try {{
     const r = await fetch('/api/state', {{cache: 'no-store'}});
@@ -432,6 +484,9 @@ async function refreshState() {{
     const sp = document.getElementById('status-pill');
     if (cg) cg.textContent = c.NO_DETECT || 0;
     if (cb) cb.textContent = c.DETECT || 0;
+    if (processSwitch && !savingProcess && typeof s.shai_enabled === 'boolean') {{
+      showProcess(s.shai_enabled, s.shai_test_locked);
+    }}
     if (sp) {{
       sp.textContent = s.running ? '가동중' : '정지';
       sp.className = 'status-pill ' + (s.running ? 'run' : 'halt');
@@ -441,7 +496,6 @@ async function refreshState() {{
 setInterval(refreshState, 2000);
 </script>
 
-{inject_html}
 """
 
 
@@ -465,16 +519,13 @@ def _render_test_page(state: RuntimeState, store: SqliteStore) -> str:
 
     # 5 시편 버튼
     btns = []
-    for m, det_pass in _TEST_DETECT_IS_PASS.items():
+    for m in _TEST_DETECT_IS_PASS:
         active = " active" if m == cur else ""
-        cd = MODE_MAPPING[m].limit_crtr_artcl_cd
-        rule = "검출=정상" if det_pass else "비검출=정상 (검출=에러)"
         btns.append(
             f'<form method="post" action="/mode" style="display:contents">'
             f'<input type="hidden" name="mode" value="{html.escape(m.value)}">'
             f'<button class="mode-btn{active}" type="submit">'
-            f'{html.escape(MODE_LABELS[m])}<br>'
-            f'<small style="font-weight:normal">{html.escape(cd)} · {rule}</small>'
+            f'{html.escape(MODE_LABELS[m])}'
             f'</button></form>'
         )
 
@@ -512,22 +563,23 @@ def _render_test_page(state: RuntimeState, store: SqliteStore) -> str:
     )
 
     cur_label = MODE_LABELS[cur] if in_test else "운영 중 (시편 미선택)"
+    process_control = _render_process_control(True, locked=True) if in_test else ""
 
     return f"""
-<div class="section" style="display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap">
+<div class="section operation-head">
   <div>
     <div class="label" style="color:#888;font-size:.9rem">현재 시편검사</div>
     <div style="font-size:1.5rem;font-weight:700;color:#e67e22">{html.escape(cur_label)}</div>
   </div>
-  {toggle_btn}
+  <div class="operation-actions">
+    {process_control}
+    {toggle_btn}
+  </div>
 </div>
 
 <div class="section">
-  <h2>시편 선택 (버튼 누른 후 시편 통과)</h2>
+  <h2>시편 선택</h2>
   <div class="mode-grid">{''.join(btns)}</div>
-  <p style="margin-top:.8rem;font-size:.8rem;color:#999">
-    공정 시작/종료 = SmartHACCP 사이트에서 운영자 직접. 시편 통과분은 해당 코드로 SHAI 송신.
-  </p>
 </div>
 
 <div class="section">
@@ -546,12 +598,16 @@ setInterval(function(){{ location.reload(); }}, 3000);
 """
 
 
-def _render_records_page(state: RuntimeState, store: SqliteStore) -> str:
-    """조회 페이지 — 최근 20건 + SHAI 통계."""
+def _render_records_page(state: RuntimeState, store: SqliteStore,
+                         config_mgr: ConfigManager | None = None, page: int = 1) -> str:
+    """조회 페이지 — 20건 단위 + SHAI 통계."""
     snap = state.snapshot()
-    recent = store.list_recent(limit=20)
     shai = store.count_by_shai_status()
+    pages = max(1, (sum(shai.values()) + 19) // 20)
+    page = max(1, min(page, pages))
+    recent = store.list_recent(limit=20, offset=(page - 1) * 20)
     cats_total = store.count_by_category()
+    shai_cfg = config_mgr.get().shai if config_mgr else None
 
     rows = []
     for r in recent:
@@ -576,13 +632,28 @@ def _render_records_page(state: RuntimeState, store: SqliteStore) -> str:
             f'<td>{html.escape(r["shai_status"])}</td>'
             f'</tr>'
         )
+        if r["shai_status"] in ("failed", "skipped"):
+            reason = str(r.get("shai_response") or "사유 없음")
+            if shai_cfg:
+                for secret in (shai_cfg.apiky_nm, shai_cfg.lcpmt_no):
+                    if secret:
+                        reason = reason.replace(secret, "[가림]")
+            code = r.get("shai_code")
+            code_text = f" ({html.escape(str(code))})" if code is not None else ""
+            rows.append(
+                f'<tr><td colspan="8" style="text-align:left">'
+                f'<div style="max-width:calc(100vw - 5rem);overflow-wrap:anywhere">'
+                f'사유{code_text}: {html.escape(reason)}</div></td></tr>'
+            )
     rows_html = "\n".join(rows) if rows else (
         '<tr class="empty-row"><td colspan="8">아직 record 없음</td></tr>'
     )
 
+    previous = f'<a href="/records?page={page - 1}">이전</a>' if page > 1 else ''
+    following = f'<a href="/records?page={page + 1}">다음</a>' if page < pages else ''
     return f"""
 <div class="section">
-  <h2>조회 · 최근 20건</h2>
+  <h2>조회</h2>
   <table>
     <thead><tr>
       <th>시각</th><th>category</th><th>mode</th><th>cd</th>
@@ -590,6 +661,9 @@ def _render_records_page(state: RuntimeState, store: SqliteStore) -> str:
     </tr></thead>
     <tbody>{rows_html}</tbody>
   </table>
+  <nav aria-label="기록 페이지" style="display:flex;gap:1rem;align-items:center;margin-top:1rem">
+    {previous}<span>{page} / {pages}</span>{following}
+  </nav>
   <div class="shai-stats">
     <span>SHAI 대기 <strong>{shai.get("pending", 0)}</strong></span>
     <span>송신 <strong>{shai.get("sent", 0)}</strong></span>
@@ -641,6 +715,8 @@ def _render_time_page(state: RuntimeState, store: SqliteStore) -> str:
 def _render_comm_page(
     config_mgr: ConfigManager,
     upload_worker: UploadWorker | None,
+    *,
+    in_test: bool = False,
 ) -> str:
     """통신 페이지 — 시스템 (infra_id 등) + SHAI 인증 설정 + worker 상태.
 
@@ -656,7 +732,7 @@ def _render_comm_page(
         else:
             masked_apiky = "•" * len(cfg.apiky_nm)
 
-    enabled_checked = "checked" if cfg.enabled else ""
+    enabled_checked = "checked" if cfg.enabled or in_test else ""
 
     worker_status_html = ""
     if upload_worker is not None:
@@ -670,7 +746,7 @@ def _render_comm_page(
     <div class="time-card"><div class="label">worker thread</div>
       <div class="value" style="color:{running_color}">{'실행 중' if st['running'] else '정지'}</div></div>
     <div class="time-card"><div class="label">활성 (enabled)</div>
-      <div class="value">{'ON' if st['enabled'] else 'OFF'}</div></div>
+      <div class="value">{'ON' if st['enabled'] or in_test else 'OFF'}</div></div>
     <div class="time-card"><div class="label">SHAI 송신 성공</div>
       <div class="value" style="color:#27ae60">{st['sent_count']}</div></div>
     <div class="time-card"><div class="label">실패</div>
@@ -679,8 +755,7 @@ def _render_comm_page(
       <div class="value" style="color:#e67e22">{st.get('skipped_stale', 0)}</div></div>
   </div>
   <p style="margin-top:.8rem;font-size:.85rem;color:#666">
-    polling {st['poll_interval_sec']}s · batch {st['batch_size']} ·
-    신선도 한계 {st.get('max_record_age_sec', '?')}s · 최근 에러: {last_err}
+    최근 에러: {last_err}
   </p>
 </div>
 """
@@ -688,46 +763,48 @@ def _render_comm_page(
     system_html = f"""
 <div class="section">
   <h2>시스템 설정</h2>
-  <p style="font-size:.85rem;color:#666;margin:.3rem 0 1rem">
-    공정 번호 (infra_id) 등 검출기 식별값. 변경 즉시 적용.
-  </p>
   <form method="post" action="/system">
     <div style="display:grid;grid-template-columns:160px 1fr;gap:.6rem;align-items:center">
       <label>공정 번호 (infra_id)</label>
-      <input name="infra_id" value="{html.escape(app_cfg.infra_id)}" placeholder="CD01" style="padding:.4rem;border:1px solid #ccc;border-radius:4px;width:160px">
+      <input name="infra_id" value="{html.escape(app_cfg.infra_id)}" style="padding:.4rem;border:1px solid #ccc;border-radius:4px;width:160px">
       <div></div>
       <div>
         <button type="submit" style="padding:.7rem 1.5rem;font-size:1rem;background:#4a90e2;color:#fff;border:0;border-radius:6px;cursor:pointer;font-weight:700">저장 + 적용</button>
       </div>
     </div>
   </form>
-  <p style="margin-top:.8rem;font-size:.8rem;color:#999">
-    참고 — config.json 에 저장됨. <strong>pipeline_test 가 별 프로세스로 실행 중이면 측정 재시작 필요</strong>.
-    pin 번호 / pull 등 GPIO 설정은 CLI 인자로만 수정 (추후 UI 확장 예정).
-  </p>
+</div>
+<div class="section">
+  <h2>입력 방식</h2>
+  <form method="post" action="/input-backend" style="display:flex;flex-wrap:wrap;align-items:center;gap:.6rem">
+    <label for="input_backend">입력 방식</label>
+    <select id="input_backend" name="input_backend" style="padding:.5rem;max-width:100%">
+      <option value="gpio" {'selected' if app_cfg.input_backend == 'gpio' else ''}>GPIO</option>
+      <option value="cfnet" {'selected' if app_cfg.input_backend == 'cfnet' else ''}>CFNET</option>
+    </select>
+    <button type="submit" style="padding:.7rem 1.5rem;font-size:1rem;background:#4a90e2;color:#fff;border:0;border-radius:6px;cursor:pointer;font-weight:700">저장 + 재시작</button>
+  </form>
 </div>
 """
 
     return system_html + f"""
 <div class="section">
   <h2>SHAI HACCP 통신 설정</h2>
-  <p style="font-size:.85rem;color:#666;margin:.3rem 0 1rem">
-    인증 정보 = 운영자 SHAI 발급. 빈 값으로 두면 송신 자동 비활성.
-  </p>
   <form method="post" action="/comm">
     <div style="display:grid;grid-template-columns:160px 1fr;gap:.6rem;align-items:center">
 
-      <label>송신 활성</label>
-      <div><input type="checkbox" name="enabled" value="1" {enabled_checked}> ON 이면 worker 가 pending row 송신</div>
+      <label for="shai-enabled">송신 활성</label>
+      <div><input id="shai-enabled" type="checkbox" name="enabled" value="1" {enabled_checked}{' disabled' if in_test else ''}>
+        {'<input type="hidden" name="enabled_locked" value="1">' if in_test else ''}</div>
 
       <label>base URL</label>
-      <input name="base_url" value="{html.escape(cfg.base_url)}" placeholder="https://www.haccp.or.kr/haccpapi/rest" style="padding:.4rem;border:1px solid #ccc;border-radius:4px">
+      <input name="base_url" value="{html.escape(cfg.base_url)}" style="padding:.4rem;border:1px solid #ccc;border-radius:4px">
 
       <label>lcpmt_no</label>
-      <input name="lcpmt_no" value="{html.escape(cfg.lcpmt_no)}" placeholder="SHAI 발급 lcpmt_no" style="padding:.4rem;border:1px solid #ccc;border-radius:4px">
+      <input name="lcpmt_no" value="{html.escape(cfg.lcpmt_no)}" style="padding:.4rem;border:1px solid #ccc;border-radius:4px">
 
       <label>apiky_nm</label>
-      <input name="apiky_nm" placeholder="{html.escape('변경 안 함 — 현재: ' + (masked_apiky or '(빈 값)'))}" style="padding:.4rem;border:1px solid #ccc;border-radius:4px" autocomplete="off">
+      <input name="apiky_nm" placeholder="{html.escape(masked_apiky or '(빈 값)')}" style="padding:.4rem;border:1px solid #ccc;border-radius:4px" autocomplete="off">
 
       <label>timeout (초)</label>
       <input name="timeout_sec" value="{cfg.timeout_sec}" type="number" step="0.5" min="1" max="60" style="padding:.4rem;border:1px solid #ccc;border-radius:4px;width:120px">
@@ -739,7 +816,7 @@ def _render_comm_page(
       <input name="batch_size" value="{cfg.batch_size}" type="number" step="1" min="1" max="100" style="padding:.4rem;border:1px solid #ccc;border-radius:4px;width:120px">
 
       <label>신선도 한계 (초)</label>
-      <input name="max_record_age_sec" value="{cfg.max_record_age_sec}" type="number" step="0.5" min="0" max="300" style="padding:.4rem;border:1px solid #ccc;border-radius:4px;width:120px"> 측정 후 이보다 오래 = 송신 X (skip). SHAI 공정시각 ±5초 권장. 0=비활성
+      <input name="max_record_age_sec" value="{cfg.max_record_age_sec}" type="number" step="0.5" min="0" max="300" style="padding:.4rem;border:1px solid #ccc;border-radius:4px;width:120px">
 
       <div></div>
       <div>
@@ -747,71 +824,10 @@ def _render_comm_page(
       </div>
     </div>
   </form>
-  <p style="margin-top:1rem;font-size:.8rem;color:#999">
-    apiky_nm 빈칸 = 기존 값 유지. 변경하려면 새 값 입력. 저장 후 즉시 worker 에 반영.
-  </p>
 </div>
 
 {worker_status_html}
 """
-
-
-# ──────────────────────────────────────────────────────────
-# DEMO 가짜 record 생성
-# ──────────────────────────────────────────────────────────
-def _make_demo_record(state: RuntimeState, infra_id: str, kind: str) -> Record:
-    """GPIO 없는 환경에서 시연용 가짜 Record 생성."""
-    snap = state.snapshot()
-    mode = snap.mode
-    product_id = snap.product_id
-    mapping = MODE_MAPPING[mode]
-    now = datetime.now()
-
-    if kind == "DETECT":
-        category = RecordCategory.DETECT
-        anomaly = AnomalyKind.NONE
-        msrmt = "1"
-        send = True
-        siren_at = now
-        delay = 350.0
-        dur = 400.0
-    elif kind == "NO_DETECT":
-        category = RecordCategory.NO_DETECT
-        anomaly = AnomalyKind.NONE
-        msrmt = "0"
-        send = True
-        siren_at = None
-        delay = 0.0
-        dur = 420.0
-    else:  # STUCK
-        category = RecordCategory.ANOMALY
-        anomaly = AnomalyKind.STUCK
-        msrmt = ""
-        send = False
-        siren_at = None
-        delay = 0.0
-        dur = 6500.0
-
-    return Record(
-        record_id=str(uuid.uuid4()),
-        infra_id=infra_id,
-        category=category,
-        anomaly_kind=anomaly,
-        mode=mode,
-        product_id=product_id,
-        msrmt_vl=msrmt,
-        ccp_type_cd=CCP_TYPE_CD,
-        limit_crtr_artcl_cd=mapping.limit_crtr_artcl_cd,
-        prdct_yn=mapping.prdct_yn,
-        check_type=CHECK_TYPE,
-        photo_started_at=now,
-        photo_ended_at=now,
-        photo_duration_ms=dur,
-        siren_started_at=siren_at,
-        match_delay_ms=delay,
-        should_send_shai=send,
-        created_at=now,
-    )
 
 
 # ──────────────────────────────────────────────────────────
@@ -859,7 +875,7 @@ class _Handler(BaseHTTPRequestHandler):
         snap = state.snapshot()
 
         if path == "/":
-            content = _render_main(state, store, show_inject=deps["show_inject"])
+            content = _render_main(state, store, deps.get("config_mgr"))
             self._send_html(_render_layout(
                 title=f"embedmetal · {MODE_LABELS[snap.mode]}",
                 content=content, snap=snap, active="main",
@@ -875,7 +891,12 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/records":
-            content = _render_records_page(state, store)
+            query = parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            try:
+                page = max(1, int(query.get("page", ["1"])[0]))
+            except ValueError:
+                page = 1
+            content = _render_records_page(state, store, deps.get("config_mgr"), page)
             self._send_html(_render_layout(
                 title="embedmetal · 조회",
                 content=content, snap=snap, active="records",
@@ -896,7 +917,7 @@ class _Handler(BaseHTTPRequestHandler):
             if cfg_mgr is None:
                 self._send_json({"error": "config_mgr 미주입 — comm 페이지 사용 불가"}, code=500)
                 return
-            content = _render_comm_page(cfg_mgr, worker)
+            content = _render_comm_page(cfg_mgr, worker, in_test=snap.mode != Mode.PRODUCT)
             self._send_html(_render_layout(
                 title="embedmetal · 통신",
                 content=content, snap=snap, active="comm",
@@ -904,12 +925,16 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/state":
+            cfg_mgr = deps.get("config_mgr")
+            in_test = snap.mode != Mode.PRODUCT
             self._send_json({
                 "mode": snap.mode.value,
                 "mode_label": MODE_LABELS[snap.mode],
                 "product_id": snap.product_id,
                 "product_name": snap.product_name,
                 "running": snap.running,
+                "shai_enabled": in_test or cfg_mgr.get().shai.enabled if cfg_mgr else None,
+                "shai_test_locked": in_test,
                 "counter_reset_at": snap.counter_reset_at.isoformat(),
                 "product_counts_since_reset": store.count_by_category(
                     after=snap.counter_reset_at, mode="PRODUCT"),
@@ -936,6 +961,28 @@ class _Handler(BaseHTTPRequestHandler):
         deps = self.server.deps  # type: ignore[attr-defined]
         path = self.path.split("?", 1)[0]
         form = self._read_form()
+
+        if path == "/process":
+            cfg_mgr = deps.get("config_mgr")
+            if cfg_mgr is None:
+                self._send_json({"error": "config_mgr 미주입"}, code=500)
+                return
+            value = form.get("enabled")
+            if value not in ("0", "1"):
+                self._send_json({"error": "잘못된 공정 상태"}, code=400)
+                return
+            in_test = deps["state"].mode != Mode.PRODUCT
+            if not in_test:
+                cfg_mgr.update_shai(enabled=value == "1")
+            refused = in_test and value == "0"
+            if refused or self.headers.get("Accept") == "application/json":
+                self._send_json({
+                    "shai_enabled": in_test or cfg_mgr.get().shai.enabled,
+                    "shai_test_locked": in_test,
+                }, code=409 if refused else 200)
+                return
+            self._send_redirect("/")
+            return
 
         if path == "/mode":
             value = form.get("mode", "")
@@ -971,19 +1018,28 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_redirect("/")
             return
 
-        if path == "/inject":
-            if not deps["show_inject"]:
-                self._send_json({"error": "inject disabled"}, code=403)
+        if path == "/input-backend":
+            cfg_mgr = deps.get("config_mgr")
+            restart = deps.get("on_restart")
+            if cfg_mgr is None or restart is None:
+                self._send_json({"error": "입력 방식 변경을 지원하지 않습니다"}, code=503)
                 return
-            kind = form.get("kind", "DETECT")
-            if kind not in ("DETECT", "NO_DETECT", "STUCK"):
-                self._send_json({"error": f"invalid kind: {kind}"}, code=400)
+            backend = form.get("input_backend", "")
+            if backend not in ("gpio", "cfnet"):
+                self._send_json({"error": "잘못된 입력 방식"}, code=400)
                 return
-            rec = _make_demo_record(deps["state"], deps["infra_id"], kind)
-            deps["store"].insert(rec)
-            logger.info("DEMO inject: %s record_id=%s mode=%s",
-                        kind, rec.record_id, rec.mode.value)
-            self._send_redirect("/records")
+            changed = backend != cfg_mgr.get().input_backend
+            if changed:
+                cfg_mgr.update_system(input_backend=backend)
+            if changed:
+                self._send_html(_render_layout(
+                    title="embedmetal · 통신", active="comm",
+                    snap=deps["state"].snapshot(),
+                    content='<div class="section"><h2>입력 방식 적용 중</h2><p>잠시 후 다시 연결합니다.</p><meta http-equiv="refresh" content="15;url=/comm"></div>',
+                ))
+                restart()
+            else:
+                self._send_redirect("/comm")
             return
 
         if path == "/system":
@@ -1008,9 +1064,9 @@ class _Handler(BaseHTTPRequestHandler):
             if cfg_mgr is None:
                 self._send_json({"error": "config_mgr 미주입"}, code=500)
                 return
-            # form 처리 — checkbox 미체크 시 키 자체가 form 에 없음
-            enabled = form.get("enabled") == "1"
-            kwargs: dict = {"enabled": enabled}
+            kwargs: dict = {}
+            if deps["state"].mode == Mode.PRODUCT and form.get("enabled_locked") != "1":
+                kwargs["enabled"] = form.get("enabled") == "1"
             for k in ("base_url", "lcpmt_no"):
                 if k in form:
                     kwargs[k] = form[k]
@@ -1055,6 +1111,7 @@ class WebServer:
         show_inject: bool = True,
         config_mgr: ConfigManager | None = None,
         upload_worker: UploadWorker | None = None,
+        on_restart=None,
     ) -> None:
         self._host = host
         self._port = port
@@ -1063,9 +1120,9 @@ class WebServer:
             "state": state,
             "store": store,
             "infra_id": infra_id,
-            "show_inject": show_inject,
             "config_mgr": config_mgr,
             "upload_worker": upload_worker,
+            "on_restart": on_restart,
         }
         self._thread: threading.Thread | None = None
 

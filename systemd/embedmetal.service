@@ -15,8 +15,8 @@ RestartSec=5
 StandardOutput=journal
 StandardError=journal
 
-# GPIO 권한 — pi 사용자는 보통 gpio 그룹 멤버
-SupplementaryGroups=gpio
+# GPIO 및 CFDI-16B 장치 접근
+SupplementaryGroups=gpio i2c
 
 [Install]
 WantedBy=multi-user.target

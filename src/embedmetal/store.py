@@ -36,7 +36,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .record import Record, RecordCategory
+from .record import Mode, Record, RecordCategory
 
 
 logger = logging.getLogger(__name__)
@@ -195,26 +195,29 @@ class SqliteStore:
             ))
 
     # ── 조회 ──────────────────────────────────────────────
-    def list_recent(self, limit: int = 100) -> list[dict[str, Any]]:
+    def list_recent(self, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
         sql = """
         SELECT * FROM records
-        ORDER BY created_at DESC
-        LIMIT ?;
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT ? OFFSET ?;
         """
         with self._lock:
-            rows = self._conn.execute(sql, (int(limit),)).fetchall()
+            rows = self._conn.execute(sql, (int(limit), int(offset))).fetchall()
         return [dict(r) for r in rows]
 
-    def list_pending(self, limit: int = 100) -> list[dict[str, Any]]:
+    def list_pending(self, limit: int = 100, *, test_only: bool = False) -> list[dict[str, Any]]:
         """SHAI 미송신 (재시도 큐). upload worker 가 polling."""
-        sql = """
+        mode_filter = "AND mode <> ?" if test_only else ""
+        params = (Mode.PRODUCT.value, int(limit)) if test_only else (int(limit),)
+        sql = f"""
         SELECT * FROM records
         WHERE shai_status = 'pending' AND should_send_shai = 1
+        {mode_filter}
         ORDER BY created_at ASC
         LIMIT ?;
         """
         with self._lock:
-            rows = self._conn.execute(sql, (int(limit),)).fetchall()
+            rows = self._conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
     def count_by_category(

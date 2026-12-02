@@ -17,7 +17,7 @@
     skipped = should_send_shai=False (ANOMALY) — 영구. 재시도 X.
 
 thread:
-    1 worker thread = 큐 polling. enabled=False 면 polling 하되 송신 X.
+    1 worker thread = 큐 polling. 송신 비활성이어도 시편검사 중 시편 기록은 송신.
     stop() = stop_event set + thread.join.
 """
 
@@ -27,7 +27,9 @@ import logging
 import threading
 from datetime import datetime
 
+from .record import Mode
 from .shai import ShaiClient, build_payload_from_row
+from .state import RuntimeState
 from .store import SqliteStore
 
 
@@ -47,7 +49,8 @@ class UploadWorker:
         store: SqliteStore 인스턴스.
         client: ShaiClient 인스턴스 (외부에서 lifecycle 관리).
         lcpmt_no, apiky_nm: SHAI 인증.
-        enabled: False 면 polling 하되 송신 X.
+        enabled: 운영 송신 설정.
+        state: 시편검사 중 송신 허용 여부를 판단하는 현재 상태.
         poll_interval_sec: 다음 batch 까지 대기 시간.
         batch_size: 1 batch 당 최대 송신 row 수.
     """
@@ -63,10 +66,13 @@ class UploadWorker:
         poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC,
         batch_size: int = DEFAULT_BATCH_SIZE,
         max_record_age_sec: float = DEFAULT_MAX_RECORD_AGE_SEC,
+        state: RuntimeState | None = None,
     ) -> None:
         self._store = store
         self._client = client
+        self._state = state
         self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
         self._lcpmt_no = lcpmt_no
         self._apiky_nm = apiky_nm
         self._enabled = enabled
@@ -125,6 +131,10 @@ class UploadWorker:
                 self._batch = int(batch_size)
             if max_record_age_sec is not None:
                 self._max_age = float(max_record_age_sec)
+        if enabled is False:
+            # Wait for any in-flight send before reporting the disabled state.
+            with self._send_lock:
+                pass
         logger.info(
             "UploadWorker reconfigure enabled=%s lcpmt_no=%s apiky_nm=%s",
             self._enabled,
@@ -133,10 +143,13 @@ class UploadWorker:
         )
 
     # ── 상태 조회 (UI) ────────────────────────────────────
+    def _in_test_mode(self) -> bool:
+        return self._state is not None and self._state.mode is not Mode.PRODUCT
+
     def status(self) -> dict[str, object]:
         with self._lock:
             return {
-                "enabled": self._enabled,
+                "enabled": self._enabled or self._in_test_mode(),
                 "lcpmt_no_set": bool(self._lcpmt_no),
                 "apiky_nm_set": bool(self._apiky_nm),
                 "poll_interval_sec": self._poll,
@@ -165,19 +178,26 @@ class UploadWorker:
             apiky = self._apiky_nm
             batch = self._batch
 
-        if not enabled:
+        if not enabled and not self._in_test_mode():
             return
         if not lcpmt or not apiky:
             return
 
-        pending = self._store.list_pending(limit=batch)
+        pending = self._store.list_pending(limit=batch, test_only=not enabled)
         if not pending:
             return
 
         for row in pending:
             if self._stop.is_set():
                 break
-            self._dispatch(row, lcpmt, apiky)
+            with self._send_lock:
+                with self._lock:
+                    if not self._enabled:
+                        if not self._in_test_mode():
+                            break
+                        if row["mode"] == Mode.PRODUCT.value:
+                            continue
+                self._dispatch(row, lcpmt, apiky)
 
     def _dispatch(self, row: dict, lcpmt: str, apiky: str) -> None:
         rid = row["record_id"]
