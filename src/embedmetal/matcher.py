@@ -39,9 +39,10 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-from .acquire import PulseEvent
+if TYPE_CHECKING:
+    from .acquire import PulseEvent
 
 
 logger = logging.getLogger(__name__)
@@ -243,6 +244,7 @@ class Matcher:
             photo_started_at=p.photo.started_at,
             photo_ended_at=p.photo.ended_at,
             photo_duration_ms=p.photo.duration_ms,
+            mode_token=p.mode_token,
         ))
 
     def _run_sweeper(self) -> None:

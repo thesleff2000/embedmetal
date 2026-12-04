@@ -553,8 +553,8 @@ def _render_test_page(state: RuntimeState, store: SqliteStore) -> str:
             f'</div></div>'
         )
 
-    toggle_btn = (
-        '<form method="post" action="/mode">'
+    exit_control = (
+        '<form id="test-exit-form" method="post" action="/mode">'
         '<input type="hidden" name="mode" value="PRODUCT">'
         '<button class="panel-btn run" style="max-width:240px" type="submit">검출 모드</button>'
         '</form>'
@@ -573,7 +573,7 @@ def _render_test_page(state: RuntimeState, store: SqliteStore) -> str:
   </div>
   <div class="operation-actions">
     {process_control}
-    {toggle_btn}
+    {exit_control}
   </div>
 </div>
 
@@ -593,7 +593,19 @@ def _render_test_page(state: RuntimeState, store: SqliteStore) -> str:
 </div>
 
 <script>
-setInterval(function(){{ location.reload(); }}, 3000);
+const reloadTestPage = () => location.reload();
+let testReloadTimer = setTimeout(reloadTestPage, 3000);
+const exitForm = document.getElementById('test-exit-form');
+
+exitForm?.addEventListener('submit', (event) => {{
+  clearTimeout(testReloadTimer);
+  if (!window.confirm('test 공정을 종료하고 검출 모드로 전환하시겠습니까?')) {{
+    event.preventDefault();
+    testReloadTimer = setTimeout(reloadTestPage, 3000);
+    return;
+  }}
+  exitForm.querySelector('button[type="submit"]').disabled = true;
+}});
 </script>
 """
 
