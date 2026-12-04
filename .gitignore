@@ -16,6 +16,8 @@ record_*.csv
 
 # config — 운영 인증값 포함 가능, 절대 push X
 config/embedmetal.json
+config/comm-password.hash
+config/.deadline-10-migrated
 
 # OS / IDE
 .DS_Store

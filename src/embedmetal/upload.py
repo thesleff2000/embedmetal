@@ -27,6 +27,7 @@ import logging
 import threading
 from datetime import datetime
 
+from .config import DEFAULT_MAX_RECORD_AGE_SEC
 from .record import Mode
 from .shai import ShaiClient, build_payload_from_row
 from .state import RuntimeState
@@ -38,8 +39,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_POLL_INTERVAL_SEC: float = 2.0
 DEFAULT_BATCH_SIZE: int = 10
-DEFAULT_MAX_RECORD_AGE_SEC: float = 5.0   # 측정 시각이 이보다 오래되면 SHAI 송신 X (skip)
-                                          # SHAI = 공정시각 ±5초 벗어나면 거절. 0 = 게이트 비활성
 
 
 class UploadWorker:

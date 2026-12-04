@@ -26,7 +26,13 @@ import json
 import logging
 import threading
 from datetime import datetime
+from hashlib import pbkdf2_hmac
+from hmac import compare_digest, digest
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from secrets import token_bytes
+from time import time
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -41,6 +47,42 @@ from .upload import UploadWorker
 
 
 logger = logging.getLogger(__name__)
+
+_COMM_SETTINGS_POSTS = frozenset(("/comm", "/system", "/input-backend"))
+_COMM_SALT_SIZE = 16
+_COMM_COOKIE = "embedmetal_comm"
+_COMM_SESSION_SECONDS = 30 * 60
+
+
+def _comm_digest(password: bytes, salt: bytes) -> bytes:
+    return pbkdf2_hmac("sha256", password, salt, 300_000)
+
+
+def make_comm_credential(password: bytes) -> str:
+    if not password:
+        raise ValueError("통신 비밀번호는 비워둘 수 없습니다.")
+    salt = token_bytes(_COMM_SALT_SIZE)
+    return (salt + _comm_digest(password, salt)).hex()
+
+
+def _load_comm_credential(path: Path | None) -> bytes | None:
+    if path is None:
+        return None
+    try:
+        credential = bytes.fromhex(path.read_text(encoding="ascii"))
+        if len(credential) == _COMM_SALT_SIZE + 32:
+            return credential
+        logger.error("통신 비밀번호 파일 형식 오류: %s", path)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        logger.error("통신 비밀번호 파일을 읽지 못했습니다: %s", path)
+    # Keep measurement running while refusing access to settings.
+    return b""
+
+
+def _sign_comm_expiry(key: bytes, expires: str) -> str:
+    return digest(key, expires.encode("ascii"), "sha256").hex()
 
 
 # mode 한글 라벨 — UI 표시용. enum 값은 영문 그대로 (SHAI 송신용).
@@ -325,7 +367,7 @@ def _render_sidebar(active: str) -> str:
 
 
 def _render_layout(
-    *, title: str, content: str, snap: StateSnapshot, active: str,
+    *, title: str, content: str, snap: StateSnapshot | None, active: str,
 ) -> str:
     """페이지 외각 = 헤더 + 본문 + (외부) 사이드바.
 
@@ -342,7 +384,7 @@ def _render_layout(
 <body>
 <div class="layout">
   <div class="main">
-    {_render_header(snap)}
+    {_render_header(snap) if snap is not None else ""}
     {content}
   </div>
 </div>
@@ -724,6 +766,22 @@ def _render_time_page(state: RuntimeState, store: SqliteStore) -> str:
 """
 
 
+def _render_comm_login(*, incorrect: bool = False) -> str:
+    error = '<p role="alert">비밀번호가 올바르지 않습니다.</p>' if incorrect else ""
+    content = f"""
+<div class="section">
+  {error}
+  <form method="post" action="/comm/login" style="display:flex;flex-wrap:wrap;align-items:center;gap:.6rem">
+    <label for="comm-password">비밀번호</label>
+    <input id="comm-password" name="password" type="password" autocomplete="current-password" required
+           style="padding:.4rem;border:1px solid #ccc;border-radius:4px;width:min(14rem,100%);min-width:0">
+    <button class="panel-btn" type="submit">확인</button>
+  </form>
+</div>
+"""
+    return _render_layout(title="embedmetal · 통신", content=content, snap=None, active="comm")
+
+
 def _render_comm_page(
     config_mgr: ConfigManager,
     upload_worker: UploadWorker | None,
@@ -827,7 +885,7 @@ def _render_comm_page(
       <label>batch 크기</label>
       <input name="batch_size" value="{cfg.batch_size}" type="number" step="1" min="1" max="100" style="padding:.4rem;border:1px solid #ccc;border-radius:4px;width:120px">
 
-      <label>신선도 한계 (초)</label>
+      <label>측정 후 송신 기한 (초)</label>
       <input name="max_record_age_sec" value="{cfg.max_record_age_sec}" type="number" step="0.5" min="0" max="300" style="padding:.4rem;border:1px solid #ccc;border-radius:4px;width:120px">
 
       <div></div>
@@ -867,9 +925,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
-    def _send_redirect(self, location: str = "/") -> None:
+    def _send_redirect(self, location: str = "/", *, cookie: str | None = None) -> None:
         self.send_response(303)
         self.send_header("Location", location)
+        if cookie is not None:
+            self.send_header("Set-Cookie", cookie)
+            self.send_header("Cache-Control", "no-store")
         self.end_headers()
 
     def _read_form(self) -> dict[str, str]:
@@ -877,6 +938,28 @@ class _Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode("utf-8") if length > 0 else ""
         parsed = parse_qs(body, keep_blank_values=True)
         return {k: v[0] for k, v in parsed.items()}
+
+    def _has_comm_access(self) -> bool:
+        deps = self.server.deps  # type: ignore[attr-defined]
+        credential = deps["comm_credential"]
+        if credential is None:
+            return True
+        if not credential:
+            return False
+
+        try:
+            cookies = SimpleCookie(self.headers.get("Cookie", ""))
+        except CookieError:
+            return False
+        session = cookies.get(_COMM_COOKIE)
+        if session is None:
+            return False
+        expires, separator, signature = session.value.partition(".")
+        return bool(
+            separator and len(expires) <= 12 and expires.isascii() and expires.isdecimal()
+            and signature.isascii() and int(expires) > time()
+            and compare_digest(_sign_comm_expiry(deps["comm_session_key"], expires), signature)
+        )
 
     # ── GET ────────────────────────────────────────────
     def do_GET(self) -> None:
@@ -924,6 +1007,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/comm":
+            if not self._has_comm_access():
+                self._send_html(_render_comm_login())
+                return
             cfg_mgr = deps.get("config_mgr")
             worker = deps.get("upload_worker")
             if cfg_mgr is None:
@@ -972,7 +1058,29 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         deps = self.server.deps  # type: ignore[attr-defined]
         path = self.path.split("?", 1)[0]
+        if path in _COMM_SETTINGS_POSTS and not self._has_comm_access():
+            self._send_json({"error": "통신 비밀번호 확인이 필요합니다."}, code=401)
+            return
         form = self._read_form()
+
+        if path == "/comm/login":
+            credential = deps["comm_credential"]
+            if credential is None:
+                self._send_redirect("/comm")
+                return
+
+            password = form.get("password", "").encode("utf-8")
+            salt, expected = credential[:_COMM_SALT_SIZE], credential[_COMM_SALT_SIZE:]
+            if not password or not credential or not compare_digest(_comm_digest(password, salt), expected):
+                self._send_html(_render_comm_login(incorrect=True), code=401)
+                return
+
+            expires = str(int(time()) + _COMM_SESSION_SECONDS)
+            signature = _sign_comm_expiry(deps["comm_session_key"], expires)
+            cookie = (f"{_COMM_COOKIE}={expires}.{signature}; Path=/; HttpOnly; "
+                      f"SameSite=Strict; Max-Age={_COMM_SESSION_SECONDS}")
+            self._send_redirect("/comm", cookie=cookie)
+            return
 
         if path == "/process":
             cfg_mgr = deps.get("config_mgr")
@@ -1123,6 +1231,7 @@ class WebServer:
         show_inject: bool = True,
         config_mgr: ConfigManager | None = None,
         upload_worker: UploadWorker | None = None,
+        comm_credential_file: Path | None = None,
         on_restart=None,
     ) -> None:
         self._host = host
@@ -1134,6 +1243,8 @@ class WebServer:
             "infra_id": infra_id,
             "config_mgr": config_mgr,
             "upload_worker": upload_worker,
+            "comm_credential": _load_comm_credential(comm_credential_file),
+            "comm_session_key": token_bytes(32),
             "on_restart": on_restart,
         }
         self._thread: threading.Thread | None = None

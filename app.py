@@ -178,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         host=host, port=port,
         show_inject=not args.no_inject,
         config_mgr=cfg_mgr, upload_worker=upload_worker,
+        comm_credential_file=Path(args.config) / "comm-password.hash",
         on_restart=request_restart,
     )
 

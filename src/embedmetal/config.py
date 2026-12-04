@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 DEFAULT_FILENAME: str = "embedmetal.json"
+DEFAULT_MAX_RECORD_AGE_SEC: float = 10.0
 
 
 @dataclass
@@ -33,7 +34,7 @@ class ShaiConfig:
     timeout_sec: float = 5.0
     poll_interval_sec: float = 0.5      # SHAI 5초 윈도 빠듯 = 자주 polling
     batch_size: int = 10
-    max_record_age_sec: float = 5.0     # 측정 후 이보다 오래 = 송신 X (skip). 0=비활성
+    max_record_age_sec: float = DEFAULT_MAX_RECORD_AGE_SEC  # 측정 후 송신 기한. 0=제한 없음
 
 
 @dataclass

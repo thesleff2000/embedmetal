@@ -19,6 +19,8 @@ curl -fsSL https://raw.githubusercontent.com/thesleff2000/embedmetal/main/instal
 설치 전 CFDI-16B를 연결하고 전원을 켭니다. 기본값은 모듈 주소 0, 포토센서 1번, 사이렌 0번입니다. 설치 명령이 재부팅을 안내하면 재부팅 후 같은 명령을 다시 실행합니다.
 
 프로그램은 `~/Desktop/embedmetal/`에 설치되고 부팅 시 자동으로 시작합니다.
+통신 창 비밀번호가 등록되지 않은 설비는 설치 중 터미널에서 비밀번호를 지정합니다.
+비대화형 설치는 비밀번호가 담긴 파일의 경로를 `EMBEDMETAL_COMM_PASSWORD_FILE`로 전달할 수 있습니다.
 
 ## 실행
 
@@ -56,7 +58,8 @@ sudo journalctl -u embedmetal -f     # 로그
 
 ## 업데이트
 
-아래 명령은 기존 입력 방식, SHAI 설정, DB를 보존합니다.
+아래 명령은 기존 입력 방식, 통신 비밀번호와 기록 DB를 보존합니다.
+기존 송신 기한이 5초인 설비는 한 번만 10초로 갱신합니다. 그 외 송신 설정은 유지합니다.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/thesleff2000/embedmetal/main/install.sh | sudo bash

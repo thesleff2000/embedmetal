@@ -7,7 +7,7 @@
 # 동작:
 #   1. apt 의존성 설치
 #   2. 최신 코드 zip 다운로드 → ~/Desktop/embedmetal/ 배치
-#      (기존 있으면 config/data 보존, 코드만 갱신)
+#      (기존 설정과 기록 보존, 이전 송신 기한 기본값 갱신)
 #   3. config 없으면 디폴트 생성
 #   4. systemd unit 등록 + 부팅 시 자동시작 + 즉시 시작
 #   5. Pi IP + 접속 URL 출력
@@ -28,6 +28,8 @@ TARGET_USER="${SUDO_USER:-${USER:-pi}}"
 TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
 TARGET_DIR="$TARGET_HOME/Desktop/embedmetal"
 CONFIG_FILE="$TARGET_DIR/config/embedmetal.json"
+COMM_CREDENTIAL_FILE="$TARGET_DIR/config/comm-password.hash"
+DEADLINE_MIGRATION="$TARGET_DIR/config/.deadline-10-migrated"
 SERVICE_NAME="embedmetal"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -117,6 +119,41 @@ elif [[ "$BACKEND" != gpio ]]; then
     err "지원하지 않는 입력 방식: $BACKEND"
 fi
 
+# 설치 파이프의 표준 입력은 스크립트이므로 비밀번호는 터미널에서 직접 받는다.
+if [[ ! -f "$COMM_CREDENTIAL_FILE" ]]; then
+    if [[ -n "${EMBEDMETAL_COMM_PASSWORD_FILE:-}" ]]; then
+        [[ -f "$EMBEDMETAL_COMM_PASSWORD_FILE" && -r "$EMBEDMETAL_COMM_PASSWORD_FILE" ]] ||
+            err "통신 비밀번호 파일을 읽을 수 없습니다."
+        COMM_PASSWORD=$(<"$EMBEDMETAL_COMM_PASSWORD_FILE")
+    else
+        if ! { exec 3<>/dev/tty; } 2>/dev/null; then
+            err "통신 비밀번호 등록에는 터미널 또는 EMBEDMETAL_COMM_PASSWORD_FILE이 필요합니다."
+        fi
+        IFS= read -r -s -p "통신 창 비밀번호: " COMM_PASSWORD <&3 ||
+            err "통신 비밀번호 입력이 취소되었습니다."
+        printf '\n' >&3
+        IFS= read -r -s -p "비밀번호 확인: " COMM_PASSWORD_CONFIRM <&3 ||
+            err "통신 비밀번호 입력이 취소되었습니다."
+        printf '\n' >&3
+        exec 3>&-
+        [[ "$COMM_PASSWORD" == "$COMM_PASSWORD_CONFIRM" ]] || err "비밀번호가 일치하지 않습니다."
+        unset COMM_PASSWORD_CONFIRM
+    fi
+    [[ -n "$COMM_PASSWORD" ]] || err "통신 비밀번호를 입력해야 합니다."
+    (
+        umask 077
+        printf '%s' "$COMM_PASSWORD" | python3 -c '
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from embedmetal.web import make_comm_credential
+
+print(make_comm_credential(sys.stdin.buffer.read()))
+' "$SRC_DIR/src" > "$TMP_DIR/comm-password.hash"
+    )
+    unset COMM_PASSWORD
+fi
+
 # 4. 배치 (config/data 보존)
 log "코드 배치: $TARGET_DIR"
 mkdir -p "$TARGET_DIR"
@@ -135,23 +172,39 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
 else
     log "기존 설정 유지"
 fi
+if [[ -f "$TMP_DIR/comm-password.hash" ]]; then
+    install -m 600 "$TMP_DIR/comm-password.hash" "$COMM_CREDENTIAL_FILE"
+fi
+chmod 600 "$COMM_CREDENTIAL_FILE"
 # data 디렉토리
 mkdir -p "$TARGET_DIR/data/logs"
 
 # 소유권
 chown -R "$TARGET_USER:$TARGET_GROUP" "$TARGET_DIR"
-if [[ "$CFNET_REQUESTED" == true ]]; then
-    runuser -u "$TARGET_USER" -- python3 - "$CONFIG_FILE" <<'PY'
+if [[ "$CFNET_REQUESTED" == true || ! -f "$DEADLINE_MIGRATION" ]]; then
+    runuser -u "$TARGET_USER" -- python3 - "$CONFIG_FILE" "$CFNET_REQUESTED" "$DEADLINE_MIGRATION" <<'PY'
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(sys.argv[1]).parents[1] / "src"))
-from embedmetal.config import load, save
+from embedmetal.config import DEFAULT_MAX_RECORD_AGE_SEC, load, save
 
+os.umask(0o077)
 directory = Path(sys.argv[1]).parent
 config = load(directory)
-config.input_backend = "cfnet"
-save(config, directory)
+migration = Path(sys.argv[3])
+changed = False
+if sys.argv[2] == "true" and config.input_backend != "cfnet":
+    config.input_backend = "cfnet"
+    changed = True
+# Only the first upgrade can treat 5 seconds as the old default.
+if not migration.exists() and config.shai.max_record_age_sec == 5.0:
+    config.shai.max_record_age_sec = DEFAULT_MAX_RECORD_AGE_SEC
+    changed = True
+if changed:
+    save(config, directory)
+migration.touch(exist_ok=True)
 PY
     chmod 600 "$CONFIG_FILE"
 fi
